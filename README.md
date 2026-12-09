@@ -42,6 +42,8 @@ The rollover half of that intent is **not** in the shipped code — it resets th
 
 The plugin registers its hooks only when the corresponding dependency is present, but it does *not* currently abort bootstrap when both are missing — see [known issues](#known-issues) #8.
 
+That is the complete list. **Breakdance and SpeedyCache are not requirements.** They were the original site's stack; the notes at the end of *Install* explain what to configure if you happen to run them, and nothing else depends on them. The plugin is theme-agnostic and works with no page cache at all — any theme that renders the standard WooCommerce cart, checkout and account hooks will show the balance.
+
 ## Install
 
 1. Copy this folder to `wp-content/plugins/pmp-store-credits-integration/`.
@@ -61,11 +63,13 @@ private $expiration_days        = 30;  // validity window of each grant
 
 Change them in the file; there is no settings screen. Moving them to constants or filters is on the roadmap.
 
-### Hosting notes
+### Notes from the original deployment (not requirements)
 
-* **Breakdance / Breakdance Zero Theme** — the theme requires the Breakdance plugin to stay active; never disable all plugins globally to debug, the front end renders a blank "Breakdance not enabled" notice.
-* **SpeedyCache Pro / LiteSpeed** — exclude My Account, cart, checkout and `admin-ajax.php` from page cache and JS/CSS minification, otherwise balances render stale or the apply-credit AJAX call breaks.
-* **Cron** — expiry runs as a single unbounded query plus a per-member re-grant loop. On a large list, batch it (see roadmap) or raise `max_execution_time` to 300 and `memory_limit` to 512M.
+None of the following is a dependency. They are recorded because they were the stack this plugin was built on, and each one changed its behaviour in a way that looked like a bug the first time.
+
+* **Breakdance** — the original site used Breakdance with the Breakdance Zero Theme. Two consequences: the theme shows a blank "Breakdance not enabled" notice when the Breakdance plugin is inactive, so never disable all plugins at once while debugging; and the inline styles in `display_credit_form()` exist because Breakdance's custom checkout columns squashed the credit box. On a conventional theme neither matters.
+* **A page-cache plugin** — the original site used SpeedyCache Pro on LiteSpeed. Exclude My Account, cart, checkout and `admin-ajax.php` from page cache *and* from JS/CSS minification, or the balance renders stale and the apply-credit AJAX call fails. With no page cache, nothing to do.
+* **A host with tight limits** — the original ran LiteSpeed with a strict `max_execution_time`. Expiry is one unbounded query plus a per-member re-grant loop; either raise `max_execution_time` to 300 and `memory_limit` to 512M, or batch it (see roadmap).
 
 ## How it works
 
