@@ -3,7 +3,7 @@
 /**
  * Plugin Name: PMP Store Credits Integration
  * Description: Integrates store credits with Paid Memberships Pro - awards credits on signup/renewal, handles expiration, and WooCommerce integration
- * Version: 1.0
+ * Version: 1.1
  * Author: Nulla Labs
  */
 
@@ -73,23 +73,10 @@ class PMP_Store_Credits {
         add_action('admin_init', [$this, 'check_pending_level_assignments']);
     }
     
-    // Ultimate membership change handler
-add_action('pmpro_after_change_membership_level', function($level_id, $user_id) {
-    $old_level = pmpro_getMembershipLevelForUser($user_id);
-    
-    // If changing FROM target level TO anything else
-    if ($old_level && $old_level->id == $this->target_membership_level && 
-        $level_id != $this->target_membership_level) {
-        
-        $this->debug_log("Membership revoked - User: {$user_id}, New Level: {$level_id}");
-        $this->remove_all_credits($user_id);
-        
-        // Force frontend refresh if user is active
-        if (get_current_user_id() == $user_id) {
-            echo '<script>jQuery(document.body).trigger("wc_fragment_refresh");</script>';
-        }
-    }
-}, 10, 2);
+    // Level changes are handled once, by handle_level_change() below.
+    // The duplicate closures that used to live here re-read the member's level
+    // *after* PMPro had already written the change, so their "was on the target
+    // level" test could never pass on cancellation or downgrade.
     
     // Temporary debug endpoint
     add_action('init', function() {
@@ -118,23 +105,8 @@ add_action('pmpro_after_change_membership_level', function($level_id, $user_id) 
         add_action('pmpro_after_checkout', [$this, 'award_credits_after_checkout'], 10, 2);
         add_action('pmpro_subscription_payment_completed', [$this, 'award_credits_on_payment']);
         
-        // Enhanced cancellation handling - handles ALL cancellation scenarios
-        add_action('pmpro_after_change_membership_level', function($level_id, $user_id) {
-            $old_level = pmpro_getMembershipLevelForUser($user_id);
-            
-            // Case 1: Complete cancellation (level_id = 0)
-            // Case 2: Changed to different paid level
-            if (($level_id == 0 || $level_id != $this->target_membership_level) && 
-                $old_level && $old_level->id == $this->target_membership_level) {
-                $this->debug_log("Membership changed from target level - User: $user_id, New Level: $level_id");
-                $this->remove_all_credits($user_id);
-                
-                // Force WooCommerce to refresh if user is on cart/checkout
-                if (class_exists('WooCommerce') && (is_cart() || is_checkout())) {
-                    WC()->cart->calculate_totals();
-                }
-            }
-        }, 10, 2);
+        // Every level change: cancellation, expiry, downgrade or upgrade.
+        add_action('pmpro_after_change_membership_level', array($this, 'handle_level_change'), 10, 3);
         
         // Additional expiration hook as backup
         add_action('pmpro_membership_post_membership_expiry', [$this, 'remove_credits_on_cancellation'], 10, 2);
@@ -297,26 +269,64 @@ add_action('pmpro_after_change_membership_level', function($level_id, $user_id) 
         }
     }
     
-        public function remove_credits_on_cancellation($user_id, $level_id) {
-        $this->debug_log("Membership expired/cancelled - User: $user_id, Level: $level_id");
-        
-        if ($level_id == $this->target_membership_level) {
-            $this->debug_log("Removing credits for cancelled membership - User: $user_id");
-            $this->remove_all_credits($user_id);
-            
-            // Also clear any active WooCommerce session
-            if (class_exists('WooCommerce') && WC()->session) {
-                WC()->session->__unset('use_store_credits');
-                $this->debug_log("Cleared WooCommerce credit session for user: $user_id");
-            }
-        }
+    /**
+     * Revoke credit for a user.
+     *
+     * Public so it can be attached to any event that means "this member is no
+     * longer paying" — subscription cancelled, payment refunded, manual admin
+     * action — without editing the class.
+     */
+    public function revoke_credits($user_id) {
+        $this->remove_all_credits((int) $user_id);
     }
-    
-    public function handle_membership_change($level_id, $user_id) {
-        // If user is downgraded or cancelled from target level, remove credits
-        if ($level_id != $this->target_membership_level) {
-            $this->remove_all_credits($user_id);
+
+    /**
+     * Handler for pmpro_after_change_membership_level.
+     *
+     * PMPro fires this *after* the level has been written, so asking for the
+     * member's current level here returns the NEW level, never the old one. The
+     * previous code stored that as $old_level and required it to equal the target
+     * level, which cannot be true on cancellation or downgrade — so the revoke
+     * branch never ran and cancelled members kept their credit.
+     *
+     * The rule is simpler: a member who is not on the target level may not hold
+     * credit. PMPro passes the previous level id as a third argument; it is
+     * accepted for logging but not depended on.
+     */
+    public function handle_level_change($level_id, $user_id, $old_level_id = null) {
+        if ((int) $level_id === (int) $this->target_membership_level) {
+            return; // still on, or moved onto, the level that earns credit
         }
+
+        $this->debug_log(sprintf(
+            'Level change - User: %d, New: %s, Old: %s - revoking credit',
+            $user_id,
+            $level_id,
+            $old_level_id === null ? 'unknown' : $old_level_id
+        ));
+
+        $this->remove_all_credits($user_id);
+    }
+
+    /**
+     * Backup handler for pmpro_membership_post_membership_expiry.
+     *
+     * Argument order has differed between PMPro releases, so instead of trusting
+     * a positional guess this checks the membership state itself: if the member
+     * still holds the target level, there is nothing to revoke.
+     */
+    public function remove_credits_on_cancellation($user_id, $level_id = null) {
+        if (!is_numeric($user_id) || (int) $user_id <= 0) {
+            return;
+        }
+
+        if (function_exists('pmpro_hasMembershipLevel')
+            && pmpro_hasMembershipLevel($this->target_membership_level, $user_id)) {
+            return; // fired before the level was actually removed
+        }
+
+        $this->debug_log("Membership expired - User: $user_id, revoking credit");
+        $this->remove_all_credits($user_id);
     }
     
     private function add_credits($user_id, $amount, $source = 'membership') {
@@ -375,13 +385,20 @@ add_action('pmpro_after_change_membership_level', function($level_id, $user_id) 
         wp_cache_delete($key, 'woocommerce');
     }
     
-    // 3. Only clear WooCommerce session if WooCommerce is loaded and user is on the frontend
-    if (class_exists('WooCommerce') && function_exists('WC') && !is_admin()) {
-        if (isset(WC()->session)) {
-            WC()->session->__unset('use_store_credits');
+    // 3. Clear the WooCommerce session flag when those objects exist.
+    //    Under wp-cron.php and in admin requests WC()->cart and WC()->session are
+    //    null, and method_exists(null, ...) throws. That fatal used to kill the
+    //    expiry job *after* the UPDATE above had already written the rows off,
+    //    so credit vanished and was never re-granted.
+    if (class_exists('WooCommerce') && function_exists('WC')) {
+        $session = WC()->session;
+        if ($session && method_exists($session, '__unset')) {
+            $session->__unset('use_store_credits');
         }
-        if (method_exists(WC()->cart, 'calculate_totals')) {
-            WC()->cart->calculate_totals();
+
+        $cart = WC()->cart;
+        if ($cart && method_exists($cart, 'calculate_totals')) {
+            $cart->calculate_totals();
         }
     }
     
@@ -432,6 +449,7 @@ add_action('pmpro_after_change_membership_level', function($level_id, $user_id) 
         $users = get_users($args);
         error_log('Found ' . count($users) . ' users to process'); // Debug line
         
+        $awarded = 0;
         if (!empty($users)) {
             foreach ($users as $user) {
                 error_log('Processing user ID: ' . $user->ID); // Debug line
@@ -440,12 +458,13 @@ add_action('pmpro_after_change_membership_level', function($level_id, $user_id) 
                 if (empty($current_credits)) {
                     error_log('Adding credits to user ID: ' . $user->ID); // Debug line
                     update_user_meta($user->ID, 'user_credits', 5);
+                    $awarded++;
                 }
             }
         }
         
         error_log('Credit awarding completed successfully'); // Debug line
-        return true;
+        return $awarded;
         
     } catch (Exception $e) {
         error_log('Credit awarding failed: ' . $e->getMessage()); // Debug line
@@ -473,7 +492,7 @@ add_action('pmpro_after_change_membership_level', function($level_id, $user_id) 
             
             if ($discount > 0) {
                 WC()->cart->add_fee(
-                    __('Store Credit', 'pmp-store-credits'), 
+                    $this->fee_label(),
                     -$discount,
                     false // Not taxable
                 );
@@ -483,39 +502,108 @@ add_action('pmpro_after_change_membership_level', function($level_id, $user_id) 
     }
     
     public function deduct_credits_on_purchase($order_id) {
-        if (!WC()->session->get('use_store_credits')) return;
+        $session = (class_exists('WooCommerce') && WC()->session) ? WC()->session : null;
+        if (!$session || !$session->get('use_store_credits')) return;
         
         $order = wc_get_order($order_id);
-        $user_id = $order->get_user_id();
+        if (!$order) return;
         
+        $user_id = $order->get_user_id();
         if (!$user_id) return;
         
-        $credits = $this->get_user_credits($user_id);
-        
         foreach ($order->get_fees() as $fee) {
-            if ($fee->get_name() == 'Store Credit Applied') {
-                $used_credits = abs($fee->get_total());
+            if ($this->is_credit_fee($fee)) {
+                $used_credits = (float) abs($fee->get_total());
                 $this->deduct_credits($user_id, $used_credits);
+                $this->debug_log("Booked £{$used_credits} credit on order {$order_id} for user {$user_id}");
                 break;
             }
         }
         
         // Clear session
-        WC()->session->set('use_store_credits', false);
+        $session->set('use_store_credits', false);
+    }
+
+    /**
+     * The fee label lives in one place. It used to be duplicated: add_fee()
+     * created "Store Credit" while the booking code searched for "Store Credit
+     * Applied", so redemptions were never written off against the balance.
+     */
+    private function fee_label() {
+        return __('Store Credit', 'pmp-store-credits');
+    }
+
+    /**
+     * Recognise the fee this plugin created. Orders placed under older builds
+     * used other labels; those are honoured too rather than silently skipped.
+     */
+    private function is_credit_fee($fee) {
+        $name   = $fee->get_name();
+        $legacy = array('Store Credit Applied', 'Store Credit Discount');
+
+        return $name === $this->fee_label() || in_array($name, $legacy, true);
     }
     
+    /**
+     * Consume up to $amount of active credit, soonest expiry first.
+     *
+     * The previous version marked every active row "used" and ignored its
+     * $amount argument, so a £3 redemption burned a £5 balance.
+     */
     private function deduct_credits($user_id, $amount) {
         global $wpdb;
-        
+
+        $amount = (float) $amount;
+        if ($amount <= 0) {
+            return 0.0;
+        }
+
         $table_name = $wpdb->prefix . 'pmp_store_credits';
-        
-        $wpdb->update(
-            $table_name,
-            array('status' => 'used'),
-            array('user_id' => $user_id, 'status' => 'active'),
-            array('%s'),
-            array('%d', '%s')
-        );
+
+        $rows = $wpdb->get_results($wpdb->prepare(
+            "SELECT id, credit_amount FROM {$table_name}
+             WHERE user_id = %d AND status = 'active' AND expiration_date > NOW()
+             ORDER BY expiration_date ASC, id ASC",
+            $user_id
+        ));
+
+        $remaining = $amount;
+        $consumed  = 0.0;
+
+        foreach ($rows as $row) {
+            if ($remaining <= 0) {
+                break;
+            }
+
+            $row_amount = (float) $row->credit_amount;
+
+            if ($row_amount <= $remaining) {
+                $wpdb->update(
+                    $table_name,
+                    array('status' => 'used'),
+                    array('id' => (int) $row->id),
+                    array('%s'),
+                    array('%d')
+                );
+                $remaining -= $row_amount;
+                $consumed  += $row_amount;
+                continue;
+            }
+
+            $wpdb->update(
+                $table_name,
+                array('credit_amount' => $row_amount - $remaining),
+                array('id' => (int) $row->id),
+                array('%f'),
+                array('%d')
+            );
+            $consumed  += $remaining;
+            $remaining  = 0;
+        }
+
+        $this->debug_log("Deducted £{$consumed} for user {$user_id} (requested £{$amount})");
+
+        return $consumed;
     }
     
     // Auto-display functions
@@ -591,7 +679,7 @@ add_action('pmpro_after_change_membership_level', function($level_id, $user_id) 
                 </div>';
     }
     
-    public function display_credit_form($atts) {
+    public function display_credit_form($atts = array()) {
         if (!is_user_logged_in() || !function_exists('WC')) {
             return '';
         }

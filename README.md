@@ -2,7 +2,7 @@
 
 A WordPress plugin that issues recurring store credit to **Paid Memberships Pro** members and lets them redeem it at **WooCommerce** checkout.
 
-> **Status: reference implementation / handover snapshot.** This is the single-file plugin as it ran in production, published for documentation and as a starting point for the refactor described in [HANDOVER.md](HANDOVER.md). It is *not* a polished public plugin: the [known issues](#known-issues) below are real and include one high-severity bug. Read them before deploying.
+> **Status: v1.1 — production snapshot plus fixes.** The plugin as it ran in production, with fixes for the three defects documented below. The unmodified original is preserved at commit `fa1276a`. It is still not a polished public plugin: the remaining [known issues](#known-issues) are real. Read them before deploying.
 
 ---
 
@@ -120,7 +120,7 @@ Balances are always read as `SUM(credit_amount) WHERE status='active' AND expira
 
 ## Verified production incident: credit expired, nothing re-granted
 
-The log below is from a live install running this plugin (absolute paths trimmed). It is the reason issue #1 exists, and it is the highest-priority defect in the codebase.
+The log below is from a live install running this plugin (absolute paths trimmed). It is the reason issue #1 exists, and it was the highest-priority defect in the codebase.
 
 ```
 [11-Aug-2025 20:21:05 UTC] [PMP CREDITS] Starting credit expiration process
@@ -172,14 +172,16 @@ if (class_exists('WooCommerce') && function_exists('WC')) {
 
 **Reading line numbers.** The deployed copy is named `pmp-store-credit-auto-award.php`; this repository ships it as `pmp-store-credits-integration.php`. The live build is three lines shorter at this point, so `:377`/`:380` correspond to `:380`/`:383` here. The file has also been through several earlier builds, so older log lines can cite methods that no longer exist.
 
+**Fixed in v1.1.** `remove_all_credits()` now checks both objects before touching them, so the cron and admin paths complete instead of dying mid-run. This section stays as the record of what happened.
+
 ## Known issues
 
-Findings from the pre-publication review of the shipped code. **#1–#3 change behaviour, not just style.**
+Findings from the review of the original build. **#1 and #2 are fixed in 1.1; #3 is a product decision, not a code defect.**
 
 | # | Severity | Issue |
 | --- | --- | --- |
-| 1 | **High** | **The expiry cron fatals before it can re-grant.** `remove_all_credits()` ends with `method_exists(WC()->cart, 'calculate_totals')`, and `WC()->cart` is null under `wp-cron.php`, so `expire_old_credits()` kills the request after committing the expiry UPDATE. Members lose credit and get nothing back. Verified in production — see the incident section above. |
-| 2 | **High** | **Redemption is never booked (in this snapshot).** `add_fee()` names the fee *Store Credit*, but `deduct_credits_on_purchase()` looks for a fee named *Store Credit Applied*, so the ledger stays `active` and a member can spend the same balance on repeated orders until it expires. `deduct_credits()` also ignores its `$amount` argument and marks every active row used, so partial redemption is not modelled. The live site did not reproduce this in the available log — but that log has no deduction logging at all, and the live file differs by a few lines, so confirm against the `status` column before treating it as settled. |
+| 1 | **High** | **Fixed in 1.1 — the expiry cron used to fatal before it could re-grant.** `remove_all_credits()` ended with `method_exists(WC()->cart, 'calculate_totals')`, and `WC()->cart` is null under `wp-cron.php`, so `expire_old_credits()` killed the request after committing the expiry UPDATE. Members lost credit and got nothing back. See the incident section above. |
+| 2 | **High** | **Fixed in 1.1 — redemption was never booked in this build.** `add_fee()` created a fee named *Store Credit* while `deduct_credits_on_purchase()` searched for *Store Credit Applied*, so the ledger stayed `active` and the same balance could be spent repeatedly. The label is now defined once (`fee_label()`), older labels are still recognised, and partial use is supported. |
 | 3 | **High** | **No rollover, contrary to the handover.** `add_credits()` calls `remove_all_credits()` first (commented `non-stackable`), cancelling any unused balance: members are reset to the fixed amount each cycle instead of carrying credit forward with a cap, which is what HANDOVER §3 describes. Whether that is a bug or a deliberate "use it or lose it" rule is a product decision, not a code one. |
 | 4 | Medium | `assets/credits.js` is enqueued on every front-end page but the file is not in the repository, so each page load requests a missing script. The real handler is inline in `display_credit_form()`. |
 | 5 | Medium | `pmpro_after_change_membership_level` is registered twice with overlapping logic, and one handler echoes `<script>` from inside the hook instead of using `wc_enqueue_js()`. |
@@ -192,18 +194,28 @@ Findings from the pre-publication review of the shipped code. **#1–#3 change b
 | 12 | Low | Currency symbol `£`, English strings and the 30-day window are hardcoded in markup and strings; not currency-agnostic or fully i18n-ready. |
 | 13 | Low | `wp_ajax_nopriv_apply_store_credit` is registered although the handler requires a logged-in user. |
 
+## What changed in 1.1
+
+* **`remove_all_credits()` guards `WC()->cart` and `WC()->session`.** Neither exists during `wp-cron.php` or most admin requests, and `method_exists(null, …)` is a fatal. This was killing the monthly expiry job after it had already written rows off.
+* **Level changes are handled once**, by `handle_level_change()`. The previous code read the member's level *after* PMPro had written the change, so its "was on the target level" test could never pass on cancellation or downgrade — the revoke branch never ran.
+* **`revoke_credits($user_id)` is public**, so it can be attached to any event that means "no longer paying" (subscription cancelled, refund) without editing the class.
+* **One fee label** (`fee_label()`), used by both creation and matching, with the older labels still recognised so existing orders book correctly.
+* **`deduct_credits()` consumes only what was used**, oldest expiry first, instead of marking every active row `used` regardless of amount.
+* **`display_credit_form($atts = array())`** — the cart and checkout hooks call it with no arguments, which was throwing `ArgumentCountError` on those templates.
+* **Bulk grant reports a real count** instead of `true`.
+
+What 1.1 does **not** do: it does not change the reset-instead-of-rollover model, and it does not revoke at the moment a subscription is cancelled if PMPro keeps the level active until the period ends. For truly immediate revocation, either enable immediate cancellation in PMPro or call `revoke_credits()` from the gateway's cancellation hook.
+
 ## Roadmap
 
-Aligned with the handover plan:
+Aligned with the handover plan. Done in 1.1: the fatal guard, redemption booking, and the revocation handler.
 
-1. **Stop the fatal first** — guard `WC()->cart` and `WC()->session` in `remove_all_credits()` so the expiry cron and admin grants can complete. Nothing else matters while a monthly job can silently delete credit.
-2. **Book redemptions correctly** — store a fee/order-meta identifier instead of matching a translated display name, and support partial use.
-3. **Decide the rollover rule** — either carry unused credit per tier up to a cap, or document "£5 per cycle, use it or lose it" and drop the rollover language from the handover.
-4. Move expiry and re-grant to batched Action Scheduler jobs (50 users per tick) instead of one WP-Cron query, so a failure affects one batch rather than the whole run.
-5. Split the monolith into `includes/class-pmp-credit-{allocator,rollover,expirer}.php` and `includes/class-wc-credit-integration.php`, with a guarded bootstrap file.
-6. Replace hardcoded properties with constants/filters and add a settings screen.
-7. Add PHPUnit / WP_Mock coverage for expiry windows, rollover caps and redemption math — the cron fatals above would have been caught by a single test that runs `expire_old_credits()` with `WC()->cart` unset.
-8. Escape/i18n pass, remove debug endpoints, delete or ship `assets/credits.js`.
+1. **Decide the rollover rule** — either carry unused credit per tier up to a cap, or document "£5 per cycle, use it or lose it" and drop the rollover language from the handover.
+2. Move expiry and re-grant to batched Action Scheduler jobs (50 users per tick) instead of one WP-Cron query, so a failure affects one batch rather than the whole run.
+3. Split the monolith into `includes/class-pmp-credit-{allocator,rollover,expirer}.php` and `includes/class-wc-credit-integration.php`, with a guarded bootstrap file.
+4. Replace hardcoded properties with constants/filters and add a settings screen.
+5. Add PHPUnit / WP_Mock coverage for expiry windows, rollover caps and redemption math — the cron fatal above would have been caught by a single test that runs `expire_old_credits()` with `WC()->cart` unset.
+6. Escape/i18n pass, remove debug endpoints, delete or ship `assets/credits.js`.
 
 ## Security review
 
